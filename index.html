@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>قارئ باركود من ملف Excel</title>
+  <style>
+    body{font-family: Arial, Helvetica, sans-serif;max-width:900px;margin:18px auto;padding:12px}
+    h1{font-size:20px;margin-bottom:6px}
+    .card{border:1px solid #ddd;border-radius:10px;padding:12px;margin-bottom:12px;box-shadow:0 2px 6px rgba(0,0,0,0.03)}
+    label{display:block;margin-bottom:6px}
+    input,button,select{padding:8px;border-radius:8px;border:1px solid #bbb;width:100%;box-sizing:border-box}
+    #result{font-size:18px;font-weight:600;margin-top:8px}
+    #reader{width:100%;min-height:220px;background:#000;border-radius:8px;overflow:hidden}
+    table{width:100%;border-collapse:collapse;margin-top:8px}
+    th,td{border:1px solid #eee;padding:8px;text-align:right}
+    .row{display:flex;gap:8px}
+    @media (max-width:600px){.row{flex-direction:column}}
+  </style>
+</head>
+<body>
+  <h1>قارئ باركود من ملف Excel (xlsx)</h1>
+  <div class="card">
+    <label>1) ارفع ملف Excel (.xlsx) — الأعمدة: <strong>Barcode</strong> من الشمال، <strong>Name</strong> ثم <strong>Price</strong></label>
+    <input id="xlsxfile" type="file" accept=".xlsx,.xls" />
+    <div id="fileStatus" style="margin-top:8px;color:#555">لم يتم تحميل أي ملف بعد.</div>
+  </div>
+
+  <div class="card">
+    <label>2) اختر طريقة الإدخال</label>
+    <div class="row">
+      <div style="flex:1">
+        <label>أدخل باركود يدوياً</label>
+        <input id="manual" placeholder="اكتب أو إلصق الباركود ثم اضغط بحث" />
+        <button id="searchBtn" style="margin-top:8px">بحث</button>
+      </div>
+      <div style="flex:1">
+        <label>أو امسح بالكاميرا (يتطلب فتح الصفحة عبر HTTPS أو من localhost)</label>
+        <div style="display:flex;gap:8px;margin-top:6px">
+          <button id="startScan">ابدأ المسح</button>
+          <button id="stopScan">إيقاف</button>
+        </div>
+      </div>
+    </div>
+    <div id="scannerArea" style="margin-top:8px;display:none">
+      <div id="reader"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <label>النتيجة</label>
+    <div id="result">لا توجد نتيجة بعد.</div>
+  </div>
+
+  <div class="card">
+    <label>الجدول (عرض أول 100 صف)</label>
+    <div style="overflow:auto;max-height:300px">
+      <table id="sheetTable"><thead><tr><th>Barcode</th><th>Name</th><th>Price</th></tr></thead><tbody></tbody></table>
+    </div>
+  </div>
+
+  <!-- مكتبات: SheetJS لقراءة الاكسل و html5-qrcode للمسح عبر الكاميرا -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/minified/html5-qrcode.min.js"></script>
+
+  <script>
+    let db = new Map();
+    let html5QrcodeScanner = null;
+
+    const fileInput = document.getElementById('xlsxfile');
+    const fileStatus = document.getElementById('fileStatus');
+    const tableBody = document.querySelector('#sheetTable tbody');
+    const resultDiv = document.getElementById('result');
+    const manualInput = document.getElementById('manual');
+    const searchBtn = document.getElementById('searchBtn');
+    const startScanBtn = document.getElementById('startScan');
+    const stopScanBtn = document.getElementById('stopScan');
+    const scannerArea = document.getElementById('scannerArea');
+
+    fileInput.addEventListener('change', async (e) => {
+      const f = e.target.files[0];
+      if(!f){ fileStatus.textContent = 'لم يتم اختيار ملف.'; return }
+      fileStatus.textContent = 'جارٍ قراءة الملف ...';
+      try{
+        const data = await f.arrayBuffer();
+        const workbook = XLSX.read(data, {type:'array'});
+        const firstSheetName = workbook.SheetNames[0];
+        const worksheet = workbook.Sheets[firstSheetName];
+        const json = XLSX.utils.sheet_to_json(worksheet, {header:1, defval: ''});
+        db.clear(); tableBody.innerHTML = '';
+        let startRow = 0;
+        const headerRow = json[0];
+        if(headerRow && headerRow.length>=3 && /barcode/i.test(String(headerRow[0]))){ startRow = 1 }
+
+        for(let i=startRow;i<json.length;i++){
+          const row = json[i];
+          if(!row) continue;
+          const barcode = String(row[0] ?? '').trim();
+          const name = String(row[1] ?? '').trim();
+          const price = String(row[2] ?? '').trim();
+          if(barcode === '') continue;
+          db.set(barcode, {name, price});
+          if(i - startRow < 100){
+            const tr = document.createElement('tr');
+            tr.innerHTML = `<td>${escapeHtml(barcode)}</td><td>${escapeHtml(name)}</td><td>${escapeHtml(price)}</td>`;
+            tableBody.appendChild(tr);
+          }
+        }
+        fileStatus.textContent = `تم تحميل ${db.size} صف.`;
+        resultDiv.textContent = 'جاهز للبحث أو المسح.';
+      }catch(err){
+        console.error(err);
+        fileStatus.textContent = 'خطأ عند قراءة الملف، تأكد أنه xlsx صالح.';
+      }
+    });
+
+    searchBtn.addEventListener('click', ()=>{
+      const code = manualInput.value.trim();
+      lookup(code);
+    });
+
+    manualInput.addEventListener('keydown',(e)=>{ if(e.key === 'Enter'){ lookup(manualInput.value.trim()) }});
+
+    function lookup(code){
+      if(!code){ resultDiv.textContent = 'اكتب باركود للبحث.'; return }
+      const item = db.get(code);
+      if(item){
+        resultDiv.innerHTML = `الباركود: <span style="font-weight:700">${escapeHtml(code)}</span><br>الاسم: ${escapeHtml(item.name)}<br>السعر: ${escapeHtml(item.price)}`;
+      }else{
+        resultDiv.textContent = 'لم يتم العثور على الباركود في الشيت.';
+      }
+    }
+
+    startScanBtn.addEventListener('click', async ()=>{
+      if(db.size === 0){ alert('حمّل ملف الاكسل أولاً حتى يتم البحث في البيانات.'); return }
+      scannerArea.style.display = 'block';
+      const readerElemId = 'reader';
+      if(html5QrcodeScanner){
+        try{ await html5QrcodeScanner.start({ facingMode: 'environment' }, { fps: 10, qrbox: 250 }, onScanSuccess); }catch(err){ console.error(err); alert('فشل تشغيل الكاميرا: ' + err.message) }
+        return;
+      }
+      html5QrcodeScanner = new Html5Qrcode(readerElemId);
+      try{
+        await html5QrcodeScanner.start({ facingMode: 'environment' }, { fps: 10, qrbox: 250 }, onScanSuccess);
+      }catch(err){
+        console.error(err);
+        alert('لا يمكن الوصول للكاميرا. للتشغيل يجب أن تكون الصفحة مفتوحة عبر HTTPS أو من localhost.');
+      }
+    });
+
+    stopScanBtn.addEventListener('click', async ()=>{
+      if(html5QrcodeScanner){
+        try{ await html5QrcodeScanner.stop(); }catch(e){}
+        html5QrcodeScanner.clear();
+        html5QrcodeScanner = null;
+      }
+      scannerArea.style.display = 'none';
+    });
+
+    function onScanSuccess(decodedText, decodedResult){
+      if(html5QrcodeScanner){
+        html5QrcodeScanner.pause();
+        setTimeout(()=>{ if(html5QrcodeScanner) html5QrcodeScanner.resume(); }, 800);
+      }
+      manualInput.value = decodedText;
+      lookup(decodedText);
+    }
+
+    function escapeHtml(text){ return String(text).replace(/[&<>"']/g, function(m){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m] }) }
+  </script>
+</body>
+</html>
